@@ -167,7 +167,6 @@ games/         your projects (not part of git)
 ## Rules of the game
 
 - ROMs are not included. Please do not share ROMs, and do not share `build/fast`: it contains game code.
-- If you publish a run, say that it was found with a search program, and with AI if you used one. Follow the rules
-  of the site: some do not accept such runs.
+- If you publish a run, follow the rules of the site.
 
 MIT license, see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).

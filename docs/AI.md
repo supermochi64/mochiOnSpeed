@@ -66,4 +66,4 @@ Small goals work better than "beat the whole game". Go through the game part by 
 - The settings in `game.cfg` are C++ expressions that run on your computer. An assistant with these tools can therefore
   run code. Use one you trust.
 - The assistant sees file names, texts and pictures of your game, and sends them to its provider.
-- If you publish a run, say that AI helped. Some sites do not accept such runs.
+- Some sites do not accept runs that were made with AI. Read their rules before you submit one.
