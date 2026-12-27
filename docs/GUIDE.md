@@ -72,6 +72,13 @@ speed too: `goal = x >= 1100 && speed >= 40`.
 
 ## Finding addresses
 
+`mos guess NAME [RUN]` does the first step alone. It plays from the end of the run with no button, Right, Right + B,
+Left and A, and lists the bytes that behave like a position, a speed, a height or a counter. The run must end at a
+moment where the player can move. It is a guess: test it with `mos values`.
+
+`mos values NAME RUN` prints every `let` value, the score and the goal of `game.cfg` along a run. Do this before
+every long search, it finds most mistakes in seconds.
+
 `mos find NAME RUN FROM TO HOW [MIN]` compares every byte between two frames of a run:
 
 - `up`: rises at least MIN times and never falls. The position while running to the right
@@ -92,6 +99,14 @@ For many games the addresses are known already, for example at
 
 An .inp file has one line per frame: pad 1 and pad 2 in hex. A=01, B=02, Select=04, Start=08, Up=10, Down=20,
 Left=40, Right=80. So `82 00` is Right + B. You can edit it by hand.
+
+## Inputs as text
+
+`mos try NAME "R+B 60, R+A+B 20, none 5"` plays Right + B for 60 frames, then Right + A + B for 20, then nothing for 5.
+It starts after `start.inp`. Use `after=RUN` for another start, `after=none` for power-on, and `save=NAME.inp` to keep
+the whole run in the folder of the game. The picture is `games/NAME/try.png`.
+
+`mos picture NAME RUN 100-400/50` puts frames 100, 150, 200 ... 400 into one picture.
 
 ## Is it real?
 

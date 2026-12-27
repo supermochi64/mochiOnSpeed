@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """mochiOnSpeed - find fast NES inputs with a very fast, exact emulator.
 
+  ./mos                                what to do next
   ./mos setup                          build everything (once)
   ./mos demo                           a complete example with a small game that is included
 
-  ./mos new NAME GAME.nes [MOVIE]      start a project in games/NAME (MOVIE: .fm2 .bk2 .fcm .inp)
-  ./mos search NAME [PART] [options]   run the search described in games/NAME/game.cfg
+Your game
+  ./mos new [NAME GAME.nes [MOVIE]]    start a project in games/NAME (MOVIE: .fm2 .bk2 .fcm .inp)
+  ./mos guess NAME [RUN]               find the addresses of position, speed and height by itself
+  ./mos values NAME [RUN]              the values from game.cfg along a run: is the goal right?
   ./mos fast NAME                      translate the game: the emulator gets 3 to 20 times faster
+  ./mos search NAME [PART] [options]   run the search described in games/NAME/game.cfg
   ./mos check NAME [RUN]               replay a result in different ways and test the goal
+  ./mos export NAME RUN OUT            make OUT.bk2 (BizHawk) or OUT.fm2 (FCEUX)
 
+With an AI assistant
+  ./mos ai NAME "WHAT YOU WANT"        start your assistant (Claude Code, Codex or Gemini CLI) on this game
+  ./mos mcp                            the same tools for AI apps, as an MCP server (docs/AI.md)
+
+Look closer
+  ./mos try NAME "R+B 60, R+A+B 20"    play these buttons after start.inp and show the result
+  ./mos picture NAME RUN FRAMES        PNG of one frame (300), several (100,200) or a range (100-400/50)
+  ./mos video NAME RUN                 simple preview video (needs ffmpeg)
   ./mos find NAME RUN FROM TO HOW      which addresses go up | down | same | change between two frames?
   ./mos watch NAME RUN ADR...          print addresses whenever they change
-  ./mos picture NAME RUN FRAME         one frame as a PNG
-  ./mos video NAME RUN                 simple preview video (needs ffmpeg)
-  ./mos export NAME RUN OUT            make OUT.bk2 (BizHawk) or OUT.fm2 (FCEUX)
+  ./mos status [NAME]                  parts, results, next step
   ./mos import MOVIE OUT.inp           movie -> text file
   ./mos compare NAME RUN DUMP          compare with a RAM dump from BizHawk (tools/dump_ram.lua)
   ./mos bench NAME                     how fast is this game?
@@ -21,10 +32,14 @@
 
 RUN is a file, or the name of a part (its best result), or "best" (the last part that has a result).
 Search options: t=THREADS w=WIDTH d=DEPTH mem=MEGABYTES more=N resume
+Options of try: after=RUN save=FILE.inp and addresses in hex. Options of values: from= to= every= part=
 """
 import binascii
+import difflib
 import fcntl
 import glob
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -35,14 +50,13 @@ import zlib
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import explore  # noqa: E402
 import movie  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
 TOOL = os.path.join(BUILD, "mostool")
 FAST = os.path.join(BUILD, "fast")
 ENV = dict(os.environ, MOS_FAST=FAST)
-BUTTONS = {"A": 1, "B": 2, "SELECT": 4, "START": 8, "UP": 16, "U": 16, "DOWN": 32, "D": 32,
-           "LEFT": 64, "L": 64, "RIGHT": 128, "R": 128, "NONE": 0, "": 0}
 
 
 def die(text):
@@ -188,7 +202,7 @@ class Project:
             return self.best(done[-1])
         if what in self.parts and os.path.exists(self.best(what)):
             return self.best(what)
-        for p in (what, self.path(what)):
+        for p in (self.path(what), what):
             if os.path.exists(p):
                 if p.endswith(".inp"):
                     return p
@@ -209,13 +223,8 @@ def parse_buttons(text):
         return [w | b for w in ways for b in range(4)]
     out = []
     for item in text.split(","):
-        pads = [0, 0]
-        for i, pad in enumerate(item.split("|")):
-            for key in pad.split("+"):
-                if key.strip().upper() not in BUTTONS or i > 1:
-                    die(f"unknown button: {item.strip()}")
-                pads[i] |= BUTTONS[key.strip().upper()]
-        out.append(pads[0] | pads[1] << 8)
+        pad1, pad2 = explore.pads(item)
+        out.append(pad1 | pad2 << 8)
     if len(out) != len(set(out)):
         die("the same buttons are listed twice")
     return out
@@ -263,6 +272,12 @@ struct Game {{
     return (i64)({score});
   }}
   bool goal(const Nes &n, int depth) {{ VALUES LETS return ({goal}); }}
+  void show(const Nes &n, int depth) {{ // for ./mos values
+    VALUES LETS
+    {show}
+    const bool lost = {dead};
+    printf("  score=%lld%s%s\\n", (long long)({score}), goal(n, depth) ? "  GOAL" : "", lost ? "  DEAD" : "");
+  }}
 {extra}}};
 
 int main(int c, char **v) {{ // PROGRAM ROM START.inp [options], or PROGRAM ROM RUN.inp verify
@@ -284,6 +299,19 @@ int main(int c, char **v) {{ // PROGRAM ROM START.inp [options], or PROGRAM ROM 
     else
       printf("GOAL NOT REACHED in %zu frames\\n", g.prefix.size());
     return !first;
+  }}
+  if (c > 7 && !strcmp(v[3], "values")) {{ // values START FROM TO EVERY
+    const int start = atoi(v[4]), from = atoi(v[5]), to = atoi(v[6]), every = atoi(v[7]);
+    Nes n(r);
+    for (int f = 1; f <= to && f <= (int)g.prefix.size(); f++) {{
+      n.frame(g.prefix[f - 1] & 255, g.prefix[f - 1] >> 8);
+      const int depth = f > start ? (f - start) / g.step : 0;
+      if (f >= from && ((f - from) % every == 0 || f == to)) {{
+        printf("frame %d", f);
+        g.show(n, depth);
+      }}
+    }}
+    return 0;
   }}
   return search(r, g, options(c, v, 3)) == INT_MAX;
 }}
@@ -317,7 +345,8 @@ def generate(p, part):
         ignore = "".join(f".ignore({a}, {n})" for a, n in parse_ignore(s.get("ignore", "")))
         text = TEMPLATE.format(
             hold=int(s.get("hold", 1)), ignore=ignore, pads=", ".join(map(str, pads)), count=len(pads),
-            lets=" ".join(f"const auto {k} = {v};" for k, v in s["let"]), dead=s.get("dead", "false"),
+            lets=" ".join(f"const auto {k} = {v};" for k, v in s["let"]),
+            show=" ".join(f'printf("  {k}=%lld", (long long)({k}));' for k in dict(s["let"])), dead=s.get("dead", "false"),
             score=s["score"], goal=s["goal"], extra=extra)
     if not os.path.exists(target) or open(target).read() != text:
         open(target, "w").write(text)
@@ -380,6 +409,7 @@ def fast(p, runs):
     run([clang, "-shared"] + [f + ".o" for f in files] + ["-o", work + "/x.so"])
     os.replace(work + "/x.so", os.path.join(FAST, crc + ".so"))
     shutil.rmtree(work)
+    open(os.path.join(p.work, "fast.crc"), "w").write(crc)
     print("done. Searches use it automatically.")
 
 
@@ -399,9 +429,18 @@ def png(path, rgb, width=256, height=240, scale=2):
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
 
 
-def picture(p, path, frame, out):
-    r = run([TOOL, "frames", p.rom, path, str(frame), str(frame)], capture_output=True)
-    png(out, r.stdout)
+def picture(p, path, frames, out):
+    count = len(movie.read(path))
+    wanted = explore.frame_list(str(frames), count)
+    raw = run([TOOL, "frames", p.rom, path, str(wanted[0]), str(wanted[-1])], capture_output=True).stdout
+    size = 256 * 240 * 3
+    pictures = [raw[(f - wanted[0]) * size:(f - wanted[0] + 1) * size] for f in wanted]
+    if len(pictures) == 1:
+        png(out, pictures[0])
+    else:
+        columns = min(len(pictures), 4)
+        png(out, *explore.montage(pictures, columns), scale=1)
+        print(f"frames {', '.join(map(str, wanted))}, {columns} in a row")
     print(os.path.relpath(out))
 
 
@@ -416,23 +455,238 @@ def video(p, path, out):
 
 
 # ---------------------------------------------------------------- commands
-def new(name, rom, start=None):
+def ask(question, default=""):
+    try:
+        said = input(question + (f" [{default}]" if default else "") + ": ").strip()
+    except (EOFError, KeyboardInterrupt):
+        die("stopped")
+    return said.strip("'\"") or default
+
+
+def example_for(rom):
+    """an included example that was made for exactly this ROM"""
+    with open(rom, "rb") as f:
+        sha1 = hashlib.sha1(f.read()[16:]).hexdigest()
+    for cfg in glob.glob(os.path.join(ROOT, "examples", "*", "game.cfg")):
+        if sha1 in open(cfg).read().lower():
+            return os.path.dirname(cfg)
+    return None
+
+
+def new(name=None, rom=None, start=None):
+    if not rom:
+        if not sys.stdin.isatty():
+            die("write it like this: ./mos new NAME GAME.nes [MOVIE]")
+        rom = os.path.expanduser(ask("ROM file (.nes)"))
+        plain = re.sub(r"[^a-z0-9]+", "-", os.path.splitext(os.path.basename(rom))[0].lower()).strip("-")
+        name = name or ask("Name of the project", plain)
+        start = os.path.expanduser(ask("Movie that plays to the start of the search (.fm2 .bk2 .fcm .inp), Enter = none"))
     if not re.fullmatch(r"[\w-]+", name):
         die("use letters, digits, - and _ for the name")
     folder = os.path.join(ROOT, "games", name)
     if os.path.exists(folder):
         die(f"games/{name} exists already")
-    if not os.path.exists(rom):
+    if not os.path.isfile(rom):
         die(f"ROM not found: {rom}")
+    with open(rom, "rb") as f:
+        if f.read(4) != b"NES\x1a":
+            die(f"{rom} is not an .nes file. If it is a ZIP, unpack it first")
+    if start and not os.path.exists(start):
+        die(f"movie not found: {start}")
     inputs = movie.read(start) if start else None  # read first, so that a bad file leaves no half project
+    example = example_for(rom)
     os.makedirs(folder)
     shutil.copy(rom, os.path.join(folder, "game.nes"))
+    shutil.copy(os.path.join(example or os.path.join(ROOT, "tools"), "game.cfg" if example else "template.cfg"),
+                os.path.join(folder, "game.cfg"))
     if inputs:
         movie.write_inp(os.path.join(folder, "start.inp"), inputs)
+    elif example:
+        shutil.copy(os.path.join(example, "start.inp"), folder)
     else:
         movie.write_inp(os.path.join(folder, "start.inp"), [(0, 0, "")] * 60)
-    shutil.copy(os.path.join(ROOT, "tools", "template.cfg"), os.path.join(folder, "game.cfg"))
-    print(f"made games/{name}. Now edit games/{name}/game.cfg, then: ./mos search {name}")
+    print(f"made games/{name}")
+    if example:
+        print(f"This game is known: settings from {os.path.relpath(example, ROOT)} are ready to use.\n"
+              f"Next:  ./mos fast {name}   and then   ./mos search {name}")
+        return
+    if not inputs:
+        print(f"""
+There is no movie, so first play to a moment where the player can move. Write buttons and frames:
+  ./mos try {name} "none 60, start 1, none 120" after=none save=start.inp
+and look at games/{name}/try.png. Repeat until it fits.""")
+    print(f"""
+Next:  ./mos guess {name}                 finds the addresses of the position
+       edit games/{name}/game.cfg         what is the goal?
+       ./mos search {name}
+Or let an AI assistant do it:  ./mos ai {name} "reach the end of the first level as fast as possible\"""")
+
+
+def state(p):
+    """-> (lines, next command) for one project"""
+    lines, todo = [], None
+    crc = os.path.join(p.work, "fast.crc")
+    is_fast = os.path.exists(crc) and os.path.exists(os.path.join(FAST, open(crc).read() + ".so"))
+    lines.append(f"emulator   {'translated (fast)' if is_fast else 'normal speed'}")
+    if not os.path.exists(os.path.join(p.dir, "start.inp")) and "start" not in p.common:
+        lines.append("start      missing")
+    untouched = open(p.cfg_path).read() == open(os.path.join(ROOT, "tools", "template.cfg")).read()
+    if untouched:
+        lines.append("game.cfg   still the empty example")
+        todo = f"./mos guess {p.name}, then describe the goal in games/{p.name}/game.cfg"
+    for part in p.parts:
+        if os.path.exists(p.best(part)):
+            lines.append(f"{part:10} {len(movie.read(p.best(part)))} frames from power-on")
+        else:
+            lines.append(f"{part:10} no result yet")
+            todo = todo or (f"./mos search {p.name} {part}" if is_fast else f"./mos fast {p.name}")
+    return lines, todo or f"./mos check {p.name}   or   ./mos export {p.name} best {p.name}.bk2"
+
+
+def projects():
+    return sorted(os.path.basename(os.path.dirname(f)) for f in glob.glob(os.path.join(ROOT, "games", "*", "game.cfg")))
+
+
+def status(names):
+    for name in names:
+        lines, todo = state(Project(name))
+        print(name)
+        for line in lines:
+            print("  " + line)
+        print("  next:      " + todo)
+    if not names:
+        print("no games yet. Start one:  ./mos new")
+
+
+def home():
+    print("mochiOnSpeed\n")
+    if not os.path.exists(TOOL):
+        print("First:     ./mos setup    build everything, takes less than a minute\n"
+              "Then:      ./mos demo     watch it solve a small game")
+    else:
+        names = projects()
+        if names:
+            status(names)
+        else:
+            print("Try it:    ./mos demo     watch it solve a small game")
+        print("\nNew game:  ./mos new")
+    print("With AI:   ./mos ai\nAll:       ./mos help")
+
+
+# ---------------------------------------------------------------- trying things out
+def split_options(a, names):
+    """-> (named options, the rest)"""
+    found = dict(x.split("=", 1) for x in a if x.partition("=")[0] in names and "=" in x)
+    return found, [x for x in a if not (x.partition("=")[0] in names and "=" in x)]
+
+
+def try_inputs(p, a):
+    options, rest = split_options(a, ("after", "save"))
+    after = options.get("after", "start.inp")
+    before = [] if after == "none" else movie.read(p.resolve(after))
+    inputs = before + explore.inputs(rest[0])
+    path = os.path.join(p.work, "try.inp")
+    movie.write_inp(path, inputs)
+    print(f"{len(before)} frames before, {len(inputs) - len(before)} new, {len(inputs)} together")
+    addresses = [hexadecimal(x) for x in rest[1:]]
+    if addresses:
+        out = run([TOOL, "watch", p.rom, path] + addresses + ["every=1"], capture_output=True, text=True).stdout
+        print(out.splitlines()[-1])
+    if "save" in options:
+        name = os.path.basename(options["save"])
+        if not name.endswith(".inp"):
+            die("save= needs a name that ends in .inp")
+        target = os.path.join(p.dir, name)
+        if os.path.exists(target):
+            os.replace(target, target + ".old")
+        shutil.copy(path, target)
+        print(f"saved as {os.path.relpath(target)}")
+    picture(p, path, "last", os.path.join(p.dir, "try.png"))
+
+
+def hexadecimal(text):
+    text = text.lower().removeprefix("0x").removeprefix("$")
+    if not re.fullmatch(r"[0-9a-f]{1,4}", text):
+        die(f"not an address: {text}")
+    return text
+
+
+def values(p, a):
+    options, rest = split_options(a, ("from", "to", "every", "part"))
+    path = p.resolve(rest[0] if rest else "best")
+    part = options.get("part") or next((x for x in p.parts if p.best(x) == path), next(iter(p.parts)))
+    order = list(p.parts)
+    before = part in order and order.index(part) > 0 and not os.path.exists(p.best(order[order.index(part) - 1]))
+    start = 0 if before else len(p.start_run(part))
+    count = len(movie.read(path))
+    first = int(options.get("from", min(start, count - 1) if count > 1 else 1) or 1)
+    last = min(int(options.get("to", count)), count)
+    every = int(options.get("every", max(1, (last - first) // 30)))
+    print(f'part "{part}", frame {first} to {last}')
+    sys.stdout.flush()
+    run([generate(p, part), p.rom, path, "values", str(start), str(max(1, first)), str(last), str(max(1, every))])
+
+
+def guess(p, what):
+    start = movie.read(p.resolve(what))
+    path, out = os.path.join(p.work, "guess.inp"), os.path.join(p.work, "guess.ram")
+
+    def dump(inputs):
+        movie.write_inp(path, inputs)
+        run([TOOL, "ram", p.rom, path, out], capture_output=True)
+        with open(out, "rb") as f:
+            f.seek(-2048 * (explore.LENGTH + 1), os.SEEK_END)
+            data = f.read()
+        return [data[i:i + 2048] for i in range(0, len(data), 2048)]
+
+    if not start:
+        die("the run is empty")
+    print(explore.report(explore.guess(start, dump), p.name))
+    os.remove(out)
+
+
+# ---------------------------------------------------------------- AI assistants
+ASSISTANTS = {"claude": ["claude"], "codex": ["codex"], "gemini": ["gemini", "-i"]}
+
+
+def ai(a):
+    options, rest = split_options(a, ("with",))
+    only_print = "--print" in rest
+    rest = [x for x in rest if x != "--print"]
+    found = [x for x in ASSISTANTS if shutil.which(x)]
+    if not rest:
+        print("""An AI assistant can do the work between the searches: find the addresses, describe the goal,
+start searches, look at the pictures and improve the settings. You say what you want in your own words.
+
+  ./mos ai mygame "reach the flag of the first level as fast as possible"
+
+This starts an assistant that is installed on this computer, in this folder. It uses your own account there,
+and it asks before it does something, as you have set it up.
+""")
+        print("Found here:  " + (", ".join(found) or "none (Claude Code, Codex and Gemini CLI are known)"))
+        print('Choose one:  ./mos ai mygame "..." with=codex\n'
+              'Any other:   ./mos ai mygame "..." --print     prints the text to paste\n'
+              "AI apps:     ./mos mcp, see docs/AI.md")
+        return 0
+    p = Project(rest[0])
+    goal = " ".join(rest[1:]) or (ask("What do you want?") if sys.stdin.isatty() else "")
+    if not goal:
+        die('say what you want: ./mos ai NAME "reach the first pit as fast as possible"')
+    text = (f'Read AGENTS.md first and work as it says. The game is "{p.name}" (folder games/{p.name}). '
+            f"My goal: {goal}")
+    if only_print:
+        print(text)
+        return 0
+    choice = options.get("with") or (found[0] if found else "")
+    if not choice:
+        die('no assistant found. "./mos ai NAME GOAL --print" gives you the text for any other one')
+    if choice not in ASSISTANTS:
+        die(f"unknown assistant: {choice}. Known: {', '.join(ASSISTANTS)}")
+    if not shutil.which(choice):
+        die(f"{choice} is not installed")
+    need_build()
+    print(f"starting {choice} ..."), sys.stdout.flush()
+    return subprocess.run(ASSISTANTS[choice] + [text], cwd=ROOT).returncode
 
 
 def make_demo(name="demo"):
@@ -460,7 +714,7 @@ def demo():
     for kind in (".bk2", ".fm2"):
         movie.write(os.path.join(p.dir, "demo" + kind), inputs, p.rom, title(p)[0], "Mochi Run")
     picture(p, best, len(inputs), os.path.join(p.dir, "demo.png"))
-    print("The game, the movies and the picture are in games/demo.")
+    print("The game, the movies and the picture are in games/demo.\n\nNow your own game:  ./mos new")
 
 
 def title(p):
@@ -496,31 +750,59 @@ def test():
     path = os.path.join(folder, "random.inp")
     movie.write_inp(path, [((i // 7 * 73) & 0xCB, 0, "") for i in range(4000)])
     expect("the same with random buttons", subprocess.run([TOOL, "check", p.rom, path], env=ENV).returncode == 0)
+    # the helpers find the known addresses of the demo game, and answer as an MCP server
+    text = subprocess.run([sys.executable, __file__, "guess", "selftest"], capture_output=True, text=True).stdout
+    expect("guess finds the position", "word(0x30, 0x31)" in text or "0x31" in text.split("Speed")[0])
+    expect("inputs as text", explore.inputs("R+B 2, 3 A | L, none") == [(130, 0, "")] * 2 + [(1, 64, "")] * 3 + [(0, 0, "")])
+    text = subprocess.run([sys.executable, __file__, "values", "selftest", "flag"], capture_output=True, text=True).stdout
+    expect("values shows the goal", "GOAL" in text.splitlines()[-1])
+    calls = [("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {}),
+             ("tools/call", {"name": "try_inputs", "arguments": {"game": "selftest", "inputs": "R+B 30"}}),
+             ("tools/call", {"name": "config", "arguments": {"game": "selftest", "content": "score = nonsense("}}),
+             ("tools/call", {"name": "search", "arguments": {"game": "selftest", "options": "t=2 w=3000", "wait": 50}}),
+             ("tools/call", {"name": "check", "arguments": {"game": "selftest"}})]
+    lines = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": q}) + "\n" for i, (m, q) in enumerate(calls))
+    text = subprocess.run([sys.executable, __file__, "mcp"], input=lines, capture_output=True, text=True).stdout
+    said = [json.loads(line).get("result", {}) for line in text.splitlines()]
+    expect("MCP: tools", len(said) == 6 and len(said[1]["tools"]) > 10)
+    expect("MCP: inputs and picture", len(said) == 6 and [c["type"] for c in said[2]["content"]] == ["text", "image"])
+    expect("MCP: a bad game.cfg is refused", len(said) == 6 and said[3]["isError"] and "flag" in p.read_cfg()[1])
+    expect("MCP: search and check", len(said) == 6 and "finished" in said[4]["content"][0]["text"] and not said[5]["isError"])
     shutil.rmtree(p.dir)
     print("all tests passed" if ok else "SOMETHING FAILED")
     return 0 if ok else 1
 
 
 def main(a):
-    if not a or a[0] in ("-h", "--help", "help"):
+    if not a:
+        return home()
+    if a[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
         return 0
     cmd, a = a[0], a[1:]
-    least = {"new": 2, "search": 1, "fast": 1, "check": 1, "find": 5, "watch": 3, "picture": 3, "video": 2,
+    least = {"guess": 1, "values": 1, "try": 2, "test-config": 1, "search": 1, "fast": 1, "check": 1, "find": 5, "watch": 3, "picture": 3, "video": 2,
              "export": 3, "import": 2, "compare": 3, "bench": 1}
-    if cmd not in least and cmd not in ("setup", "demo", "test"):
-        die(f'unknown command "{cmd}". ./mos help shows all commands')
+    if cmd not in least and cmd not in ("setup", "demo", "test", "new", "status", "ai", "mcp"):
+        near = difflib.get_close_matches(cmd, list(least) + ["setup", "demo", "test", "new", "status"], 1)
+        die(f'unknown command "{cmd}".' + (f" Do you mean {near[0]}?" if near else "") + " ./mos help shows all commands")
     if len(a) < least.get(cmd, 0):
         die("something is missing: " + next(l for l in __doc__.splitlines() if f"./mos {cmd} " in l).strip())
     if cmd == "setup":
         return setup()
     if cmd == "new":
         return new(*a[:3])
+    if cmd == "status":
+        return status(a or projects())
+    if cmd == "ai":
+        return ai(a)
     if cmd == "import":
         inputs = movie.read(a[0])
         movie.write_inp(a[1], inputs)
         print(len(inputs), "frames")
         return 0
+    if cmd == "mcp":
+        import mcp
+        return mcp.serve()
     need_build()
     if cmd == "demo":
         return demo()
@@ -541,13 +823,31 @@ def main(a):
         path = p.resolve(what)
         run([TOOL, "check", p.rom, path])
         part = next((x for x in p.parts if p.best(x) == path), None)
-        return verify(p, part, path) if part else 0
+        if not part:
+            print("this run is not the result of a part, so no goal was tested")
+            return 0
+        bad = verify(p, part, path)
+        if not bad and " values START" in open(os.path.join(p.work, part + ".cpp")).read():
+            sys.stdout.flush()
+            values(p, [path, "part=" + part, f"from={len(movie.read(path))}"])
+        return bad
+    elif cmd == "guess":
+        guess(p, a[0] if a else "start.inp")
+    elif cmd == "try":
+        try_inputs(p, a)
+    elif cmd == "values":
+        values(p, a)
+    elif cmd == "test-config":
+        for part in p.parts:
+            generate(p, part)
+        print("game.cfg is correct. Parts: " + ", ".join(p.parts))
     elif cmd == "find":
         run([TOOL, "find", p.rom, p.resolve(a[0])] + a[1:])
     elif cmd == "watch":
-        run([TOOL, "watch", p.rom, p.resolve(a[0])] + [x.removeprefix("0x").removeprefix("$") for x in a[1:]])
+        run([TOOL, "watch", p.rom, p.resolve(a[0])] + [x if x.startswith("every=") else hexadecimal(x) for x in a[1:]])
     elif cmd == "picture":
-        picture(p, p.resolve(a[0]), int(a[1]), a[2] if len(a) > 2 else os.path.join(p.dir, f"frame{a[1]}.png"))
+        picture(p, p.resolve(a[0]), a[1], a[2] if len(a) > 2 else os.path.join(
+            p.dir, "frame" + re.sub(r"[^0-9a-z]+", "-", a[1]) + ".png"))
     elif cmd == "video":
         video(p, p.resolve(a[0]), a[1] if len(a) > 1 else os.path.join(p.dir, "preview.mp4"))
     elif cmd == "export":

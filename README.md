@@ -5,14 +5,25 @@
 # mochiOnSpeed
 
 Find fast NES speedruns by searching: a very fast, exact NES emulator with a parallel search on top.
+Use it by hand, or let your AI assistant do the work.
+
+## About
+
+A tool-assisted speedrun (TAS) is a list of button presses, one for every frame, that finishes a game as fast as
+possible. Making one by hand takes weeks of trying. mochiOnSpeed does the trying: you say what the goal is, it plays
+the game millions of times, keeps the best attempts and writes the winner as a movie for BizHawk or FCEUX.
 
 You describe a game in a small text file: which buttons may be pressed, what counts as progress, and when the
-goal is reached. mochiOnSpeed tries millions of inputs per second, keeps the best attempts, and writes the
-result as a movie for BizHawk or FCEUX.
+goal is reached. That file is all it needs. You can write it yourself, `mos guess` helps with the addresses, or an
+AI assistant writes it, starts the searches, looks at the pictures and improves the settings until it is fast.
+
+It is made by mochi64 for everybody who likes speedruns: beginners who want to see a first run in a minute,
+TAS makers who want to save frames in a hard room, and people who want to see what their AI can do in a real game.
 
 - **Fast:** about 10,000 to 50,000 frames per second and thread, usually 100,000 to 300,000 after `mos fast`
 - **Exact:** compared with BizHawk's NesHawk core, the memory of every frame, on 24 movies of real games
-- **Easy:** no programming needed to start, and a small demo game is included
+- **Easy:** no programming needed to start, a small demo game is included, and `./mos` always tells you the next step
+- **Made for AI too:** one command starts your assistant on a game, and an MCP server connects AI apps
 
 ![The demo game](docs/demo.png)
 
@@ -28,6 +39,8 @@ sudo apt install clang-19 make       # Debian, Ubuntu (or a newer number)
 ```
 
 ```
+git clone https://github.com/supermochi64/mochiOnSpeed
+cd mochiOnSpeed
 ./mos setup
 ./mos demo
 ```
@@ -35,19 +48,42 @@ sudo apt install clang-19 make       # Debian, Ubuntu (or a newer number)
 The demo takes 10 to 20 seconds. It searches the fastest way through the included game, replays it from
 power-on, and puts two movies and a picture into `games/demo`.
 
-## Your own game
+## With an AI assistant
+
+```
+./mos new mygame "My Game.nes" start.fm2
+./mos ai mygame "reach the flag of the first level as fast as possible"
+```
+
+`mos ai` starts Claude Code, Codex or Gemini CLI, whichever you have, with your own account. The assistant reads
+[AGENTS.md](AGENTS.md), finds the addresses, writes the goal, runs the searches, looks at the pictures and checks the
+result. You can watch and talk to it the whole time. Any other assistant works too:
+`./mos ai mygame "..." --print` prints the text to paste.
+
+For AI apps without a terminal there is an MCP server, `./mos mcp`. [docs/AI.md](docs/AI.md) shows how to connect it.
+
+The search itself needs no AI and no internet.
+
+## By hand
 
 You need your own ROM file, and best a movie that already plays to the point where the search should begin.
 
 ```
-./mos new mygame "My Game.nes" start.fm2     # .fm2, .bk2, .fcm or .inp
+./mos new                                    # asks for everything
+./mos new mygame "My Game.nes" start.fm2     # the same in one line: .fm2, .bk2, .fcm or .inp
 ```
 
-**1. Find the addresses.** Which bytes grow while the player runs to the right, between frames 300 and 360?
+No movie? Write the way through the title screen as text, and look at the picture:
 
 ```
-./mos find mygame start.inp 300 360 up 10
-./mos watch mygame start.inp 86 6D 57        # print them whenever they change
+./mos try mygame "none 60, start 1, none 200" after=none save=start.inp
+```
+
+**1. Find the addresses.** `guess` presses buttons and looks which bytes behave like a position, a speed or a height:
+
+```
+./mos guess mygame
+./mos watch mygame start.inp 86 6D 57        # print addresses whenever they change
 ```
 
 **2. Describe the goal** in `games/mygame/game.cfg`:
@@ -61,9 +97,10 @@ dead    = ram[0x0E] == 0x0B
 ignore  = 0x00-0x08, 0x7E0-0x7EF
 ```
 
-**3. Search.**
+**3. Search.** First see if the values make sense, then start.
 
 ```
+./mos values mygame start.inp
 ./mos fast mygame          # once: translate the game, the emulator gets 3 to 20 times faster
 ./mos search mygame
 ```
@@ -78,7 +115,7 @@ ignore  = 0x00-0x08, 0x7E0-0x7EF
 
 Always play the result in BizHawk before you call it a run.
 [docs/GUIDE.md](docs/GUIDE.md) explains every setting and how to get better results.
-`examples/super-mario-bros` is a complete example for a real game.
+`examples/super-mario-bros` is a complete example for a real game. `./mos new` recognises that ROM and uses it.
 
 ## What it can do
 
@@ -122,13 +159,15 @@ mos            the command
 core/          emulator (nes.h, core.cpp) and search (search.h)
 tools/         translator, movie files, assembler for the demo
 examples/      the demo game and settings for a real one
-docs/          guide, C++ interface
+docs/          guide, AI, C++ interface
+AGENTS.md      how an AI assistant should work with mos
 games/         your projects (not part of git)
 ```
 
 ## Rules of the game
 
 - ROMs are not included. Please do not share ROMs, and do not share `build/fast`: it contains game code.
-- If you publish a run, say that it was found with a search program, and follow the rules of the site.
+- If you publish a run, say that it was found with a search program, and with AI if you used one. Follow the rules
+  of the site: some do not accept such runs.
 
 MIT license, see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
