@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""mochiOnSpeed - find fast NES inputs with a very fast, exact emulator.
+
+  ./mos setup                          build everything (once)
+  ./mos demo                           a complete example with a small game that is included
+
+  ./mos new NAME GAME.nes [MOVIE]      start a project in games/NAME (MOVIE: .fm2 .bk2 .fcm .inp)
+  ./mos search NAME [PART] [options]   run the search described in games/NAME/game.cfg
+  ./mos fast NAME                      translate the game: the emulator gets 3 to 20 times faster
+  ./mos check NAME [RUN]               replay a result in different ways and test the goal
+
+  ./mos find NAME RUN FROM TO HOW      which addresses go up | down | same | change between two frames?
+  ./mos watch NAME RUN ADR...          print addresses whenever they change
+  ./mos picture NAME RUN FRAME         one frame as a PNG
+  ./mos video NAME RUN                 simple preview video (needs ffmpeg)
+  ./mos export NAME RUN OUT            make OUT.bk2 (BizHawk) or OUT.fm2 (FCEUX)
+  ./mos import MOVIE OUT.inp           movie -> text file
+  ./mos compare NAME RUN DUMP          compare with a RAM dump from BizHawk (tools/dump_ram.lua)
+  ./mos bench NAME                     how fast is this game?
+  ./mos test                           self test
+
+RUN is a file, or the name of a part (its best result), or "best" (the last part that has a result).
+Search options: t=THREADS w=WIDTH d=DEPTH mem=MEGABYTES more=N resume
+"""
+import binascii
+import fcntl
+import glob
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import movie  # noqa: E402
+
+BUILD = os.path.join(ROOT, "build")
+TOOL = os.path.join(BUILD, "mostool")
+FAST = os.path.join(BUILD, "fast")
+ENV = dict(os.environ, MOS_FAST=FAST)
+BUTTONS = {"A": 1, "B": 2, "SELECT": 4, "START": 8, "UP": 16, "U": 16, "DOWN": 32, "D": 32,
+           "LEFT": 64, "L": 64, "RIGHT": 128, "R": 128, "NONE": 0, "": 0}
+
+
+def die(text):
+    sys.exit("mos: " + text)
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, env=ENV, **kw)
+    if r.returncode:
+        sys.exit(r.returncode)
+    return r
+
+
+# ---------------------------------------------------------------- setup
+def find_clang():
+    """newest clang++ on this computer -> (command, version)"""
+    names = ["clang++"] + [f"clang++-{v}" for v in range(40, 18, -1)]
+    best = (None, 0)
+    for name in names:
+        if shutil.which(name):
+            text = subprocess.run([name, "--version"], capture_output=True, text=True).stdout
+            m = re.search(r"clang version (\d+)", text)
+            if m and int(m[1]) > best[1] and "Apple" not in text:
+                best = (name, int(m[1]))
+    return best
+
+
+def setup():
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        die("needs Linux on a 64 bit Intel or AMD processor. On Windows use WSL.")
+    flags = open("/proc/cpuinfo").read()
+    if " avx2 " not in flags or " aes " not in flags:
+        die("this processor has no AVX2 or no AES instructions")
+    clang, version = find_clang()
+    if version < 19:
+        die("needs clang 19 or newer" + (f", found {version}" if version else "") + """
+  Arch:            sudo pacman -S clang make
+  Fedora:          sudo dnf install clang make
+  Debian, Ubuntu:  sudo apt install clang-19 make   (or a newer number)""")
+    for tool in ("make", "ar"):
+        if not shutil.which(tool):
+            die(f"{tool} is missing, please install it")
+    os.makedirs(FAST, exist_ok=True)
+    line = f"CXX_ = {clang}\n"
+    path = os.path.join(BUILD, "config.mk")
+    if not os.path.exists(path) or open(path).read() != line:
+        open(path, "w").write(line)
+    make("all")
+    print(f"ready (clang {version}). Next: ./mos demo")
+
+
+def make(target):
+    """one at a time, so that two mos commands can run side by side"""
+    os.makedirs(BUILD, exist_ok=True)
+    with open(os.path.join(BUILD, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run(["make", "-s", "-C", ROOT, target])
+
+
+def need_build():
+    if not os.path.exists(os.path.join(BUILD, "config.mk")):
+        setup()
+    else:
+        make("all")
+
+
+# ---------------------------------------------------------------- projects
+class Project:
+    """games/NAME with its game.cfg"""
+
+    def __init__(self, name):
+        self.name = name
+        self.dir = os.path.join(ROOT, "games", name)
+        self.work = os.path.join(self.dir, "work")
+        self.cfg_path = os.path.join(self.dir, "game.cfg")
+        if not os.path.exists(self.cfg_path):
+            die(f'there is no game "{name}". Make one: ./mos new {name} GAME.nes')
+        self.common, self.parts = self.read_cfg()
+        self.rom = self.path(self.common.get("rom", "game.nes"))
+        if not os.path.exists(self.rom):
+            die(f"ROM not found: {self.rom}")
+        os.makedirs(self.work, exist_ok=True)
+
+    def path(self, p):
+        return os.path.normpath(os.path.join(self.dir, os.path.expanduser(p)))
+
+    def read_cfg(self):
+        """key = value lines; [part NAME] starts a part. "let x = ..." lines are kept in order."""
+        common, parts, now = {"let": []}, {}, None
+        for number, line in enumerate(open(self.cfg_path), 1):
+            line = line.split("#")[0].strip()
+            if not line:
+                continue
+            m = re.fullmatch(r"\[part\s+([\w-]+)\]", line)
+            if m:
+                now = parts[m[1]] = {"let": []}
+                continue
+            target = common if now is None else now
+            m = re.fullmatch(r"let\s+(\w+)\s*=\s*(.+)", line)
+            if m:
+                target["let"].append((m[1], m[2]))
+                continue
+            key, eq, value = line.partition("=")
+            key = key.strip()
+            if not eq or key not in KEYS:
+                die(f"{self.cfg_path}, line {number}: I do not understand: {line}")
+            target[key] = value.strip()
+        return common, parts or {"main": {"let": []}}
+
+    def settings(self, part):
+        if part not in self.parts:
+            die(f'{self.name} has no part "{part}". Parts: {", ".join(self.parts)}')
+        s = dict(self.common)
+        s.update(self.parts[part])
+        s["let"] = self.common["let"] + self.parts[part]["let"]
+        return s
+
+    def best(self, part):
+        return os.path.join(self.work, part + ".best.inp")
+
+    def start_run(self, part):
+        """inputs before the search: the "start" setting, or the result of the part before"""
+        s, order = self.settings(part), list(self.parts)
+        i = order.index(part)
+        if "start" in self.parts[part] or i == 0:
+            inputs = movie.read(self.path(s.get("start", "start.inp")))
+            if "start_frames" in s:
+                inputs = inputs[:int(s["start_frames"])]
+        else:
+            if not os.path.exists(self.best(order[i - 1])):
+                die(f'part "{part}" needs the result of "{order[i - 1]}" first')
+            inputs = movie.read(self.best(order[i - 1]))
+        if any(f for _, _, f in inputs):
+            die("the start uses the reset button, searches cannot do that")
+        return inputs
+
+    def resolve(self, what):
+        """file name or part name -> path of an .inp file"""
+        if what == "best":
+            done = [p for p in self.parts if os.path.exists(self.best(p))]
+            if not done:
+                die("no result yet")
+            return self.best(done[-1])
+        if what in self.parts and os.path.exists(self.best(what)):
+            return self.best(what)
+        for p in (what, self.path(what)):
+            if os.path.exists(p):
+                if p.endswith(".inp"):
+                    return p
+                out = os.path.join(self.work, "import.inp")
+                movie.write_inp(out, movie.read(p))
+                return out
+        die(f"not a file and not a finished part: {what}")
+
+
+KEYS = ("rom", "start", "start_frames", "buttons", "hold", "score", "goal", "dead", "ignore", "bucket",
+        "buckets", "bound", "options", "author", "title")
+
+
+def parse_buttons(text):
+    """ "none, R, R+A | L" -> list of pad1 | pad2 << 8 """
+    if text.strip().lower() == "all":
+        ways = (0, 16, 32, 64, 128, 16 | 64, 16 | 128, 32 | 64, 32 | 128)
+        return [w | b for w in ways for b in range(4)]
+    out = []
+    for item in text.split(","):
+        pads = [0, 0]
+        for i, pad in enumerate(item.split("|")):
+            for key in pad.split("+"):
+                if key.strip().upper() not in BUTTONS or i > 1:
+                    die(f"unknown button: {item.strip()}")
+                pads[i] |= BUTTONS[key.strip().upper()]
+        out.append(pads[0] | pads[1] << 8)
+    if len(out) != len(set(out)):
+        die("the same buttons are listed twice")
+    return out
+
+
+def parse_ignore(text):
+    out = []
+    for item in filter(None, (t.strip() for t in text.split(","))):
+        a, _, b = item.partition("-")
+        a, b = int(a, 0), int(b or a, 0)
+        if not 0 <= a <= b < 0x800:
+            die(f"ignore: {item} is not in the work RAM (0x000-0x7FF)")
+        out.append((a, b - a + 1))
+    return out
+
+
+TEMPLATE = """// made by mos from game.cfg. To write your own version see docs/CPP.md
+#include "core/search.h"
+using namespace nes;
+
+struct Game {{
+  std::vector<u16> prefix;
+  int step = {hold};
+  Mask mask;
+  Game() {{ mask{ignore}; }}
+
+  int inputs(const Nes &, int, u16 *list) {{
+    static const u16 pads[] = {{{pads}}};
+    memcpy(list, pads, sizeof pads);
+    return {count};
+  }}
+  H128 key(const Nes &n) {{ return hash(n, mask); }}
+
+#define VALUES                                                                      \\
+  const u8 *ram = n.ram;                                                            \\
+  auto mem = [&](int a) {{ return (int)n.peek(a); }};                                 \\
+  auto word = [&](int low, int high) {{ return n.peek(low) | n.peek(high) << 8; }};   \\
+  auto sbyte = [&](int a) {{ return (int)(signed char)n.peek(a); }};                  \\
+  (void)ram, (void)mem, (void)word, (void)sbyte;
+#define LETS {lets}
+  i64 score(const Nes &n, int depth) {{
+    VALUES LETS
+    if ({dead})
+      return DEAD;
+    return (i64)({score});
+  }}
+  bool goal(const Nes &n, int depth) {{ VALUES LETS return ({goal}); }}
+{extra}}};
+
+int main(int c, char **v) {{ // PROGRAM ROM START.inp [options], or PROGRAM ROM RUN.inp verify
+  Rom r;
+  if (c < 3 || !r.load(v[1]))
+    return 1;
+  Game g;
+  g.prefix = loadInp(v[2]);
+  if (c > 3 && !strcmp(v[3], "verify")) {{
+    Nes n(r);
+    int first = 0;
+    for (size_t f = 0; f < g.prefix.size(); f++) {{
+      n.frame(g.prefix[f] & 255, g.prefix[f] >> 8);
+      if (!first && f + 1 >= (size_t)atoi(v[4]) && g.goal(n, 0))
+        first = f + 1;
+    }}
+    if (first)
+      printf("goal reached at frame %d, the run has %zu frames\\n", first, g.prefix.size());
+    else
+      printf("GOAL NOT REACHED in %zu frames\\n", g.prefix.size());
+    return !first;
+  }}
+  return search(r, g, options(c, v, 3)) == INT_MAX;
+}}
+"""
+
+
+def generate(p, part):
+    """game.cfg -> C++ -> program. A file games/NAME/PART.cpp of your own replaces the generated one."""
+    s = p.settings(part)
+    own, target = os.path.join(p.dir, part + ".cpp"), os.path.join(p.work, part + ".cpp")
+    if os.path.exists(own):
+        text = open(own).read()
+    else:
+        for key in ("buttons", "score", "goal"):
+            if key not in s:
+                die(f'game.cfg: "{key}" is missing')
+        pads = parse_buttons(s["buttons"])
+        extra = ""
+        if "bucket" in s:
+            if "buckets" not in s:
+                die('game.cfg: "bucket" also needs "buckets" (how many there are)')
+            extra += f"""  int buckets() {{ return {s['buckets']}; }}
+  int bucket(const Nes &n) {{
+    VALUES LETS
+    const int b = (int)({s['bucket']});
+    return b < 0 ? 0 : b >= buckets() ? buckets() - 1 : b;
+  }}
+"""
+        if "bound" in s:
+            extra += f"  int bound(const Nes &n) {{ VALUES LETS const int b = (int)({s['bound']}); return b < 0 ? 0 : b; }}\n"
+        ignore = "".join(f".ignore({a}, {n})" for a, n in parse_ignore(s.get("ignore", "")))
+        text = TEMPLATE.format(
+            hold=int(s.get("hold", 1)), ignore=ignore, pads=", ".join(map(str, pads)), count=len(pads),
+            lets=" ".join(f"const auto {k} = {v};" for k, v in s["let"]), dead=s.get("dead", "false"),
+            score=s["score"], goal=s["goal"], extra=extra)
+    if not os.path.exists(target) or open(target).read() != text:
+        open(target, "w").write(text)
+    program = os.path.relpath(target[:-4], ROOT)
+    make(program)
+    return os.path.join(ROOT, program)
+
+
+def search(p, part, options):
+    s = p.settings(part)
+    program = generate(p, part)
+    start = p.start_run(part)
+    start_path = os.path.join(p.work, part + ".start.inp")
+    movie.write_inp(start_path, start)
+    out = os.path.join(p.work, part)
+    if "resume" not in options:
+        for f in (out + ".best.inp", out + ".lead.inp", out + ".ck"):
+            if os.path.exists(f):
+                os.replace(f, f + ".old")
+    default = [f"t={max(1, (os.cpu_count() or 2) - 2)}", "mem=2000", "w=100000", "d=2000", "log=10"]
+    print(f'{p.name}, part "{part}": {len(start)} frames before the search')
+    r = subprocess.run([program, p.rom, start_path] + default + s.get("options", "").split() + options
+                       + ["out=" + os.path.relpath(out)], env=ENV)
+    if not os.path.exists(p.best(part)):
+        lead = f"\nThe best attempt so far is {os.path.relpath(out + '.lead.inp')}" if os.path.exists(out + ".lead.inp") else ""
+        die("no result. Try a larger w=, a different score, or more buttons." + lead)
+    return r.returncode
+
+
+def verify(p, part, path):
+    program = generate(p, part)
+    after = len(p.start_run(part)) if part else 0
+    return subprocess.run([program, p.rom, path, "verify", str(after + 1)], env=ENV).returncode
+
+
+def fast(p, runs):
+    """translate the game with a profile of all runs we have, plus random play"""
+    clang = open(os.path.join(BUILD, "config.mk")).read().split("=")[1].strip()
+    runs = runs or sorted(glob.glob(os.path.join(p.work, "*.inp")) + glob.glob(os.path.join(p.dir, "*.inp")))
+    work = os.path.join(p.work, "fast")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    os.makedirs(FAST, exist_ok=True)
+    print("looking at the code that runs ...")
+    run([TOOL, "profile", p.rom, work + "/profile"] + runs + ["random:6000:1", "random:6000:2"])
+    jobs = max(1, min(8, (os.cpu_count() or 2) // 2))
+    r = run([sys.executable, os.path.join(ROOT, "tools/translate.py"), p.rom, work + "/profile", work + "/g", str(jobs * 2)],
+            capture_output=True, text=True)
+    crc = re.search(r"crc ([0-9a-f]+)", r.stdout)[1]
+    print("compiling, this can take a few minutes for a big game ...")
+    files = sorted(glob.glob(work + "/g_*.cpp"))
+    flags = "-std=c++20 -O2 -march=native -fPIC -fno-exceptions -fomit-frame-pointer -w".split()
+    waiting, running = list(files), []
+    while waiting or running:
+        while waiting and len(running) < jobs:
+            f = waiting.pop()
+            running.append(subprocess.Popen([clang] + flags + ["-c", f, "-o", f + ".o"]))
+        if running.pop(0).wait():
+            die("the compiler failed")
+    run([clang, "-shared"] + [f + ".o" for f in files] + ["-o", work + "/x.so"])
+    os.replace(work + "/x.so", os.path.join(FAST, crc + ".so"))
+    shutil.rmtree(work)
+    print("done. Searches use it automatically.")
+
+
+# ---------------------------------------------------------------- pictures
+def png(path, rgb, width=256, height=240, scale=2):
+    rows = bytearray()
+    for y in range(height):
+        row = rgb[y * width * 3:(y + 1) * width * 3]
+        big = b"".join(row[x * 3:x * 3 + 3] * scale for x in range(width))
+        rows += (b"\0" + big) * scale
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", binascii.crc32(kind + data))
+
+    head = struct.pack(">IIBBBBB", width * scale, height * scale, 8, 2, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
+
+
+def picture(p, path, frame, out):
+    r = run([TOOL, "frames", p.rom, path, str(frame), str(frame)], capture_output=True)
+    png(out, r.stdout)
+    print(os.path.relpath(out))
+
+
+def video(p, path, out):
+    if not shutil.which("ffmpeg"):
+        die("ffmpeg is missing")
+    a = subprocess.Popen([TOOL, "frames", p.rom, path], stdout=subprocess.PIPE, env=ENV)
+    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "256x240",
+         "-r", "39375000/655171", "-i", "-", "-vf", "scale=1024:960:flags=neighbor", "-pix_fmt", "yuv420p", out],
+        stdin=a.stdout)
+    print(os.path.relpath(out))
+
+
+# ---------------------------------------------------------------- commands
+def new(name, rom, start=None):
+    if not re.fullmatch(r"[\w-]+", name):
+        die("use letters, digits, - and _ for the name")
+    folder = os.path.join(ROOT, "games", name)
+    if os.path.exists(folder):
+        die(f"games/{name} exists already")
+    if not os.path.exists(rom):
+        die(f"ROM not found: {rom}")
+    inputs = movie.read(start) if start else None  # read first, so that a bad file leaves no half project
+    os.makedirs(folder)
+    shutil.copy(rom, os.path.join(folder, "game.nes"))
+    if inputs:
+        movie.write_inp(os.path.join(folder, "start.inp"), inputs)
+    else:
+        movie.write_inp(os.path.join(folder, "start.inp"), [(0, 0, "")] * 60)
+    shutil.copy(os.path.join(ROOT, "tools", "template.cfg"), os.path.join(folder, "game.cfg"))
+    print(f"made games/{name}. Now edit games/{name}/game.cfg, then: ./mos search {name}")
+
+
+def make_demo(name="demo"):
+    folder = os.path.join(ROOT, "games", name)
+    os.makedirs(folder, exist_ok=True)
+    run([sys.executable, os.path.join(ROOT, "tools/asm.py"), os.path.join(ROOT, "examples/mochi-run/mochi-run.asm"),
+         os.path.join(folder, "game.nes")])
+    for f in ("game.cfg", "start.inp"):
+        shutil.copy(os.path.join(ROOT, "examples/mochi-run", f), folder)
+    return Project(name)
+
+
+def demo():
+    p = make_demo()
+    print("1. translate the game"), sys.stdout.flush()
+    fast(p, [])
+    print("\n2. search"), sys.stdout.flush()
+    search(p, "flag", [])
+    print("\n3. replay from power-on"), sys.stdout.flush()
+    best = p.best("flag")
+    verify(p, "flag", best)
+    run([TOOL, "check", p.rom, best])
+    print("\n4. movies and a picture")
+    inputs = movie.read(best)
+    for kind in (".bk2", ".fm2"):
+        movie.write(os.path.join(p.dir, "demo" + kind), inputs, p.rom, title(p)[0], "Mochi Run")
+    picture(p, best, len(inputs), os.path.join(p.dir, "demo.png"))
+    print("The game, the movies and the picture are in games/demo.")
+
+
+def title(p):
+    return p.common.get("author", "anonymous"), p.common.get("title", p.name)
+
+
+def test():
+    ok = True
+
+    def expect(what, good):
+        nonlocal ok
+        ok &= bool(good)
+        print(("ok      " if good else "FAILED  ") + what)
+
+    # movies survive a round trip
+    folder = os.path.join(BUILD, "test")
+    os.makedirs(folder, exist_ok=True)
+    p = make_demo("selftest")
+    inputs = [((i * 37) & 255, (i * 91) & 255, "R" if i == 50 else "") for i in range(300)]
+    for kind in ("inp", "bk2", "fm2"):
+        path = os.path.join(folder, "m." + kind)
+        movie.write(path, inputs, p.rom)
+        expect(f"write and read .{kind}", movie.read(path) == inputs)
+    # results do not depend on the number of threads, and interpreter and translation agree
+    fast(p, [])
+    results = []
+    for t in (1, 3):
+        search(p, "flag", [f"t={t}", "w=3000", "log=1000"])
+        results.append(open(p.best("flag")).read())
+    expect("1 and 3 threads give the same result", results[0] == results[1])
+    expect("the result reaches the goal", verify(p, "flag", p.best("flag")) == 0)
+    expect("interpreter = translation", subprocess.run([TOOL, "check", p.rom, p.best("flag")], env=ENV).returncode == 0)
+    path = os.path.join(folder, "random.inp")
+    movie.write_inp(path, [((i // 7 * 73) & 0xCB, 0, "") for i in range(4000)])
+    expect("the same with random buttons", subprocess.run([TOOL, "check", p.rom, path], env=ENV).returncode == 0)
+    shutil.rmtree(p.dir)
+    print("all tests passed" if ok else "SOMETHING FAILED")
+    return 0 if ok else 1
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, a = a[0], a[1:]
+    least = {"new": 2, "search": 1, "fast": 1, "check": 1, "find": 5, "watch": 3, "picture": 3, "video": 2,
+             "export": 3, "import": 2, "compare": 3, "bench": 1}
+    if cmd not in least and cmd not in ("setup", "demo", "test"):
+        die(f'unknown command "{cmd}". ./mos help shows all commands')
+    if len(a) < least.get(cmd, 0):
+        die("something is missing: " + next(l for l in __doc__.splitlines() if f"./mos {cmd} " in l).strip())
+    if cmd == "setup":
+        return setup()
+    if cmd == "new":
+        return new(*a[:3])
+    if cmd == "import":
+        inputs = movie.read(a[0])
+        movie.write_inp(a[1], inputs)
+        print(len(inputs), "frames")
+        return 0
+    need_build()
+    if cmd == "demo":
+        return demo()
+    if cmd == "test":
+        return test()
+    p, a = Project(a[0]), a[1:]
+    if cmd == "search":
+        options = [x for x in a if "=" in x or x == "resume"]
+        named = [x for x in a if x not in options]
+        for part in named or list(p.parts):
+            search(p, part, options)
+            verify(p, part, p.best(part))
+            print(f"result: {os.path.relpath(p.best(part))}")
+    elif cmd == "fast":
+        fast(p, [p.resolve(x) for x in a])
+    elif cmd == "check":
+        what = a[0] if a else "best"
+        path = p.resolve(what)
+        run([TOOL, "check", p.rom, path])
+        part = next((x for x in p.parts if p.best(x) == path), None)
+        return verify(p, part, path) if part else 0
+    elif cmd == "find":
+        run([TOOL, "find", p.rom, p.resolve(a[0])] + a[1:])
+    elif cmd == "watch":
+        run([TOOL, "watch", p.rom, p.resolve(a[0])] + [x.removeprefix("0x").removeprefix("$") for x in a[1:]])
+    elif cmd == "picture":
+        picture(p, p.resolve(a[0]), int(a[1]), a[2] if len(a) > 2 else os.path.join(p.dir, f"frame{a[1]}.png"))
+    elif cmd == "video":
+        video(p, p.resolve(a[0]), a[1] if len(a) > 1 else os.path.join(p.dir, "preview.mp4"))
+    elif cmd == "export":
+        movie.write(a[1], movie.read(p.resolve(a[0])), p.rom, *title(p))
+        print(a[1])
+    elif cmd == "compare":
+        run([TOOL, "compare", p.rom, p.resolve(a[0]), a[1]])
+    elif cmd == "bench":
+        run([TOOL, "bench", p.rom, p.resolve(a[0] if a else "start.inp")])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
