@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="mochiOnSpeed logo" width="400">
+</p>
+
 # mochiOnSpeed
 
 Find fast NES speedruns by searching: a very fast, exact NES emulator with a parallel search on top.
